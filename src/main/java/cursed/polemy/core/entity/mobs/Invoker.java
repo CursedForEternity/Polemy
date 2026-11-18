@@ -318,7 +318,7 @@ public class Invoker extends AbstractVillagerExtra {
         }
         @Override
         protected SoundEvent getSpellPrepareSound() {
-            return SoundEvents.EVOKER_PREPARE_ATTACK;
+            return SoundEvents.ILLUSIONER_PREPARE_MIRROR;
         }
         @Override
         protected InvokerSpell getSpell() {

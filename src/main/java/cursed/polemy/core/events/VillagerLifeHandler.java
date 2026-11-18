@@ -3,6 +3,7 @@ package cursed.polemy.core.events;
 import cursed.polemy.Polemy;
 import cursed.polemy.core.entity.AbstractVillagerExtra;
 import cursed.polemy.registry.entities.MobsPolemy;
+import cursed.polemy.registry.items.ItemsPolemy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.core.Holder;
@@ -22,8 +23,10 @@ import net.minecraft.world.entity.ai.village.poi.PoiType;
 import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.animal.IronGolem;
+import net.minecraft.world.entity.monster.Witch;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.entity.npc.VillagerProfession;
+import net.minecraft.world.entity.npc.VillagerTrades;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.raid.Raid;
 import net.minecraft.world.item.ItemStack;
@@ -39,12 +42,16 @@ import net.minecraftforge.event.entity.EntityJoinLevelEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.player.PlayerInteractEvent;
 import net.minecraftforge.event.entity.player.PlayerSleepInBedEvent;
+import net.minecraftforge.event.village.VillagerTradesEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.registries.ForgeRegistries;
 
 import javax.annotation.Nullable;
 import java.util.*;
+
+import static cursed.polemy.core.events.WitchNeutralityHandler.isVillageDefenderWitch;
+import static cursed.polemy.core.events.WitchNeutralityHandler.isWitchInRaid;
 
 @Mod.EventBusSubscriber(modid = Polemy.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public class VillagerLifeHandler {
@@ -930,17 +937,20 @@ public class VillagerLifeHandler {
                 return false;
             }
 
-            // Immediate danger check: hurt recently, active raid nearby, or hostile monster within 16 blocks
             boolean recentlyHurt = this.villager.getLastHurtByMob() != null;
             boolean activeRaid = level.getRaidAt(this.villager.blockPosition()) != null
                     && level.getRaidAt(this.villager.blockPosition()).isActive();
-            boolean monsterClose = !level.getEntitiesOfClass(
+
+            // Check for nearby monsters, EXCLUDING peaceful, non-raiding, or defender witches
+            boolean realMonsterClose = !level.getEntitiesOfClass(
                     net.minecraft.world.entity.monster.Monster.class,
                     this.villager.getBoundingBox().inflate(16.0D),
-                    m -> m.isAlive() && !(m instanceof net.minecraft.world.entity.monster.Creeper)
+                    m -> m.isAlive()
+                            && !(m instanceof net.minecraft.world.entity.monster.Creeper)
+                            && (!(m instanceof Witch witch) || isWitchInRaid(witch) && !isVillageDefenderWitch(witch))
             ).isEmpty();
 
-            return recentlyHurt || activeRaid || monsterClose;
+            return recentlyHurt || activeRaid || realMonsterClose;
         }
 
         @Override
@@ -1805,6 +1815,22 @@ public class VillagerLifeHandler {
 
             anchors.sort(Comparator.comparingDouble(pos -> pos.distSqr(currentPos)));
             return anchors.isEmpty() ? null : anchors.get(0);
+        }
+    }
+
+    @SubscribeEvent
+    public static void addCustomLibrarianTrades(VillagerTradesEvent event) {
+        if (event.getType() == VillagerProfession.LIBRARIAN) {
+
+            List<VillagerTrades.ItemListing> level3Trades = event.getTrades().get(3);
+
+            level3Trades.add((trader, random) -> new MerchantOffer(
+                    new ItemStack(Items.EMERALD, 15),
+                    new ItemStack(ItemsPolemy.HIRE_SCROLL.get(), 1),
+                    32,
+                    4,
+                    0.05f
+            ));
         }
     }
 }

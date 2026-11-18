@@ -25,6 +25,9 @@ public class ItemsPolemy {
     public static final RegistryObject<Item> LARES_SPAWN_EGG = ITEMS.register("lare_spawn_egg",
             () -> new ForgeSpawnEggItem(MobsPolemy.LARES, 0xd9cf1a, 0x9BE3E8, new Item.Properties()));
 
+    public static final RegistryObject<Item> HIRE_SCROLL = ITEMS.register("hire_scroll",
+            () -> new Item(new Item.Properties()));
+
 
     public static void register(IEventBus eventBus) {
         ITEMS.register(eventBus);

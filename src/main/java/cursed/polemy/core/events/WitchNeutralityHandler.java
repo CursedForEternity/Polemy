@@ -13,7 +13,9 @@ import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.goal.Goal;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.animal.IronGolem;
 import net.minecraft.world.entity.monster.AbstractIllager;
 import net.minecraft.world.entity.monster.Witch;
@@ -41,7 +43,6 @@ import java.util.*;
 @Mod.EventBusSubscriber(modid = Polemy.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public class WitchNeutralityHandler {
 
-    // Maps Village Center -> Set of Player UUIDs who recently harmed villagers there
     private static final Map<BlockPos, Set<UUID>> VILLAGE_OFFENDERS = new HashMap<>();
 
     public static boolean isWitchInRaid(Witch witch) {
@@ -59,6 +60,10 @@ public class WitchNeutralityHandler {
         return witch.getPersistentData().getBoolean("VillageDefender");
     }
 
+    public static boolean isRaidSpawnedWitch(Witch witch) {
+        return witch.getPersistentData().getBoolean("RaidSpawnedWitch");
+    }
+
     public static boolean isSapientBeing(LivingEntity entity) {
         return entity instanceof Player
                 || entity instanceof AbstractVillager
@@ -73,9 +78,15 @@ public class WitchNeutralityHandler {
         witch.getPersistentData().putBoolean("VillageDefender", true);
         witch.setTarget(null);
 
-        // Remove from Raid boss-bar count so players can win the raid without killing allied witches
-        if (witch.getCurrentRaid() != null) {
-            witch.getCurrentRaid().removeFromRaid(witch, true);
+        // Safely strip her out of any active raid tracking completely
+        net.minecraft.world.entity.raid.Raid raid = witch.getCurrentRaid();
+        if (raid != null) {
+            raid.removeFromRaid(witch, true);
+        } else {
+            var localRaid = level.getRaidAt(witch.blockPosition());
+            if (localRaid != null) {
+                localRaid.removeFromRaid(witch, true);
+            }
         }
 
         witch.playSound(SoundEvents.WITCH_CELEBRATE, 1.1F, 1.1F);
@@ -84,9 +95,6 @@ public class WitchNeutralityHandler {
                 8, 0.3D, 0.3D, 0.3D, 0.0D);
     }
 
-    // =========================================================================
-    // 1. RECORD PLAYER OFFENSES WHEN THEY HURT VILLAGERS OR GUARDS
-    // =========================================================================
     @SubscribeEvent
     public static void onVillagerHurtByPlayer(LivingHurtEvent event) {
         if (event.getEntity().level().isClientSide() || !(event.getEntity().level() instanceof ServerLevel level)) {
@@ -101,53 +109,78 @@ public class WitchNeutralityHandler {
         }
     }
 
-    // =========================================================================
-    // 2. RAID START & RAID-WITCH DEFECTION SCANNER
-    // =========================================================================
     @SubscribeEvent
     public static void onLevelTick(TickEvent.LevelTickEvent event) {
         if (event.phase != TickEvent.Phase.END || !(event.level instanceof ServerLevel level)) {
             return;
         }
 
-        // Check every 10 ticks (0.5 seconds) so local witches flip to defenders before fighting villagers
-        if (level.getGameTime() % 10L != 0L) {
-            return;
+        // 0. Prevent villagers from panicking around peaceful, non-raiding witches
+        if (level.getGameTime() % 10L == 0L) {
+            for (Villager villager : level.getEntities(EntityType.VILLAGER, LivingEntity::isAlive)) {
+                if (level.getRaidAt(villager.blockPosition()) != null) {
+                    continue; // Let them panic normally during active raids
+                }
+
+                boolean nearbyPeacefulWitch = !level.getEntitiesOfClass(
+                        Witch.class,
+                        villager.getBoundingBox().inflate(8.0D),
+                        w -> w.isAlive() && !isWitchInRaid(w) && w.getTarget() == null
+                ).isEmpty();
+
+                if (nearbyPeacefulWitch && villager.getBrain().hasMemoryValue(net.minecraft.world.entity.ai.memory.MemoryModuleType.NEAREST_HOSTILE)) {
+                    villager.getBrain().eraseMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.NEAREST_HOSTILE);
+                    villager.getBrain().eraseMemory(MemoryModuleType.IS_PANICKING);
+                }
+            }
         }
 
+        // 1 & 2 & 3. Your existing Witch mercenary, deserter, and local defense code...
         for (Witch witch : level.getEntities(EntityType.WITCH, LivingEntity::isAlive)) {
-            var raid = level.getRaidAt(witch.blockPosition());
-            if (raid == null || !raid.isActive()) {
-                continue;
+            // 1. Handle Mercenary / Raid-Spawned Witches deserting if village has defenders
+            if (isRaidSpawnedWitch(witch) && !witch.getPersistentData().getBoolean("DesertingMercenary")) {
+                var raid = level.getRaidAt(witch.blockPosition());
+                if (raid != null && raid.isActive()) {
+                    boolean villageHasDefenders = !level.getEntitiesOfClass(
+                            Witch.class,
+                            witch.getBoundingBox().inflate(32.0D),
+                            w -> w != witch && (isVillageDefenderWitch(w) || w.getPersistentData().getBoolean("LocalVillageWitch"))
+                    ).isEmpty();
+
+                    if (villageHasDefenders) {
+                        witch.getPersistentData().putBoolean("DesertingMercenary", true);
+                        raid.removeFromRaid(witch, true);
+                        witch.setTarget(null);
+                        level.sendParticles(ParticleTypes.SMOKE, witch.getX(), witch.getY() + 1.0D, witch.getZ(), 5, 0.2, 0.2, 0.2, 0.0);
+                    }
+                }
             }
 
-            if (!isVillageDefenderWitch(witch)) {
-                // 1. Local village witch -> immediately joins village defense
+            // 2. Deserter AI: Run away from village center and despawn when far enough
+            if (witch.getPersistentData().getBoolean("DesertingMercenary")) {
+                if (witch.tickCount % 40 == 0) {
+                    BlockPos villageCenter = VillagerLifeHandler.getVillageCenter(level, witch.blockPosition());
+                    double fleeX = witch.getX() + (witch.getX() - villageCenter.getX());
+                    double fleeZ = witch.getZ() + (witch.getZ() - villageCenter.getZ());
+                    witch.getNavigation().moveTo(fleeX, witch.getY(), fleeZ, 1.25D);
+                }
+                if (level.getNearestPlayer(witch, 64.0D) == null) {
+                    witch.discard();
+                    continue;
+                }
+            }
+
+            // 3. Normal local witch raid conversion scan
+            var raid = level.getRaidAt(witch.blockPosition());
+            if (raid != null && raid.isActive() && !isVillageDefenderWitch(witch) && !isRaidSpawnedWitch(witch)) {
                 if (witch.getPersistentData().getBoolean("LocalVillageWitch")
                         && witch.blockPosition().distSqr(raid.getCenter()) <= 3600.0D) {
                     convertToVillageDefender(level, witch);
-                    continue;
-                }
-
-                // 2. Raid-wave witch spots an existing Village Defender Witch -> switches sides!
-                List<Witch> nearbyDefenders = level.getEntitiesOfClass(
-                        Witch.class,
-                        witch.getBoundingBox().inflate(24.0D),
-                        other -> other.isAlive() && other != witch && isVillageDefenderWitch(other)
-                );
-                for (Witch defender : nearbyDefenders) {
-                    if (witch.hasLineOfSight(defender)) {
-                        convertToVillageDefender(level, witch);
-                        break;
-                    }
                 }
             }
         }
     }
 
-    // =========================================================================
-    // 3. MUTUAL NEUTRALITY & VILLAGE DEFENDER PROTECTION
-    // =========================================================================
     @SubscribeEvent
     public static void onTargetChange(LivingChangeTargetEvent event) {
         LivingEntity attacker = event.getEntity();
@@ -156,52 +189,34 @@ public class WitchNeutralityHandler {
             return;
         }
 
-        // Village Defender Witches never target Players, Villagers, Guards, Golems, or other Defender Witches
-        if (attacker instanceof Witch witch && isVillageDefenderWitch(witch)) {
-            if (isSapientBeing(newTarget) && !(newTarget instanceof Raider)) {
-                event.setCanceled(true);
+        if (newTarget instanceof Witch witch) {
+            if (isWitchInRaid(witch) && !isVillageDefenderWitch(witch)) {
                 return;
             }
+
+            if (attacker instanceof IronGolem || attacker instanceof AbstractVillagerExtra || attacker instanceof Villager) {
+                event.setCanceled(true);
+                ((PathfinderMob) attacker).setTarget(null);
+                return;
+            }
+        }
+
+        if (attacker instanceof Witch witch && isVillageDefenderWitch(witch)) {
             if (newTarget instanceof Witch otherWitch && isVillageDefenderWitch(otherWitch)) {
                 event.setCanceled(true);
+                witch.setTarget(null);
                 return;
             }
-        }
-
-        // Guards and Iron Golems never attack a Village Defender Witch
-        if (newTarget instanceof Witch witch && isVillageDefenderWitch(witch)) {
-            if (attacker instanceof AbstractVillagerExtra || attacker instanceof IronGolem) {
+            if (newTarget instanceof Raider) {
+                return;
+            }
+            if (isSapientBeing(newTarget)) {
                 event.setCanceled(true);
-                return;
-            }
-        }
-
-        // Case A: Non-defender Witch trying to target a sapient being outside a raid
-        if (attacker instanceof Witch witch && !isWitchInRaid(witch) && !isVillageDefenderWitch(witch)) {
-            if (isSapientBeing(newTarget) && witch.getLastHurtByMob() != newTarget) {
-                event.setCanceled(true);
-                return;
-            }
-        }
-
-        // Case B: Illager, Guard, or Iron Golem trying to target a peaceful Witch outside a raid
-        if (newTarget instanceof Witch witch && !isWitchInRaid(witch) && !isVillageDefenderWitch(witch)) {
-            boolean witchIsHostile = witch.getTarget() != null && isSapientBeing(witch.getTarget());
-            boolean witchHurtAttacker = attacker.getLastHurtByMob() == witch;
-
-            if (!witchIsHostile && !witchHurtAttacker) {
-                if (attacker instanceof AbstractIllager
-                        || attacker instanceof AbstractVillagerExtra
-                        || attacker instanceof IronGolem) {
-                    event.setCanceled(true);
-                }
+                witch.setTarget(null);
             }
         }
     }
 
-    // =========================================================================
-    // 4. INJECT GOALS INTO VILLAGERS, CLERICS, AND WITCHES
-    // =========================================================================
     @SubscribeEvent
     public static void onEntityJoin(EntityJoinLevelEvent event) {
         if (event.getLevel().isClientSide()) {
@@ -212,20 +227,26 @@ public class WitchNeutralityHandler {
             villager.goalSelector.addGoal(4, new ClericGossipWithWitchGoal(villager));
             villager.goalSelector.addGoal(5, new VillagerTradeWithWitchGoal(villager));
         } else if (event.getEntity() instanceof Witch witch) {
-            witch.goalSelector.addGoal(1, new VillageDefenderWitchGoal(witch));
-            witch.goalSelector.addGoal(1, new WitchHexOffenderGoal(witch));
-
             if (event.getLevel() instanceof ServerLevel serverLevel) {
                 var raid = serverLevel.getRaidAt(witch.blockPosition());
-                if ((raid == null || !raid.isActive()) && !witch.hasActiveRaid()) {
+                if (raid != null && raid.isActive()) {
+                    witch.getPersistentData().putBoolean("RaidSpawnedWitch", true);
+                } else {
                     witch.getPersistentData().putBoolean("LocalVillageWitch", true);
                 }
             }
+
+            if (!isRaidSpawnedWitch(witch)) {
+                witch.targetSelector.removeAllGoals(goal ->
+                        goal instanceof net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal
+                );
+            }
+
+            witch.goalSelector.addGoal(1, new VillageDefenderWitchGoal(witch));
+            witch.goalSelector.addGoal(1, new WitchHexOffenderGoal(witch));
         }
     }
-    // =========================================================================
-// GOAL A: CLERICS TRADE BREWING SUPPLIES & GOSSIP ABOUT OFFENDING PLAYERS
-// =========================================================================
+
     private static class ClericGossipWithWitchGoal extends Goal {
         private final Villager cleric;
         private Witch targetWitch;
@@ -311,9 +332,7 @@ public class WitchNeutralityHandler {
             this.targetWitch = null;
         }
     }
-    // =========================================================================
-// GOAL B: WITCH WALKS TO GOSSIPED PLAYER -> THROWS WEAKNESS + SLOWNESS -> RETURNS
-// =========================================================================
+
     private static class WitchHexOffenderGoal extends Goal {
         private final Witch witch;
         private Player targetPlayer;
@@ -425,9 +444,7 @@ public class WitchNeutralityHandler {
             this.throwStage = 0;
         }
     }
-    // =========================================================================
-// GOAL C: GENERAL VILLAGERS BARTERING WITH PEACEFUL WITCHES
-// =========================================================================
+
     private static class VillagerTradeWithWitchGoal extends Goal {
         private final Villager villager;
         private Witch targetWitch;
@@ -499,9 +516,7 @@ public class WitchNeutralityHandler {
             this.targetWitch = null;
         }
     }
-    // =========================================================================
-// GOAL D: VILLAGE DEFENDER WITCH (Throws Offensive Potions at Raiders + Heals Allies)
-// =========================================================================
+
     private static class VillageDefenderWitchGoal extends Goal {
         private final Witch witch;
         private LivingEntity actionTarget;
@@ -516,7 +531,7 @@ public class WitchNeutralityHandler {
             if (!isVillageDefenderWitch(this.witch) || !(this.witch.level() instanceof ServerLevel level)) {
                 return false;
             }
-// 1. Check for injured village defenders/villagers/golems within 12 blocks first
+            // 1. Check for injured village defenders/villagers/golems within 12 blocks first
             List injuredAllies = level.getEntitiesOfClass(
                     LivingEntity.class,
                     this.witch.getBoundingBox().inflate(12.0D),
@@ -532,7 +547,7 @@ public class WitchNeutralityHandler {
                 this.isHealingAlly = true;
                 return true;
             }
-// 2. Otherwise target the closest invading Raider (excluding other Village Defender Witches)
+            // 2. Otherwise target the closest invading Raider (excluding other Village Defender Witches)
             List raiders = level.getEntitiesOfClass(
                     Raider.class,
                     this.witch.getBoundingBox().inflate(24.0D),
@@ -591,6 +606,24 @@ public class WitchNeutralityHandler {
             thrown.shoot(dx, dy + horizDist * 0.2D, dz, 0.85F, 3.5F);
             this.witch.playSound(SoundEvents.WITCH_THROW, 1.0F, 0.95F);
             level.addFreshEntity(thrown);
+        }
+    }
+
+    @SubscribeEvent
+    public static void onVillagerLivingTick(net.minecraftforge.event.entity.living.LivingEvent.LivingTickEvent event) {
+        if (event.getEntity().level().isClientSide() || !(event.getEntity() instanceof Villager villager)) {
+            return;
+        }
+
+        var brain = villager.getBrain();
+        var hostileMemory = brain.getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.NEAREST_HOSTILE);
+
+        if (hostileMemory.isPresent() && hostileMemory.get() instanceof Witch witch) {
+            // If the witch is peaceful, bartering, or a village defender, clear the hostility memory so they don't panic
+            if (!isWitchInRaid(witch) || isVillageDefenderWitch(witch)) {
+                brain.eraseMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.NEAREST_HOSTILE);
+                brain.eraseMemory(MemoryModuleType.IS_PANICKING);
+            }
         }
     }
 }

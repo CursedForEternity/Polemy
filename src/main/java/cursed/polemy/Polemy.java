@@ -52,6 +52,9 @@ public class Polemy {
             event.accept(ItemsPolemy.INVOKER_SPAWN_EGG);
             event.accept(ItemsPolemy.LARES_SPAWN_EGG);
         }
+        if (event.getTabKey() == CreativeModeTabs.TOOLS_AND_UTILITIES) {
+            event.accept(ItemsPolemy.HIRE_SCROLL);
+        }
     }
 
     private void commonSetup(final FMLCommonSetupEvent event) {
